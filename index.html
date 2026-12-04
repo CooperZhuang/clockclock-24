@@ -75,6 +75,9 @@
     -webkit-tap-highlight-color: transparent;
   }
 
+  /* 面板挂在表盘下面，不参与布局，所以开关面板不会让时钟挪位 */
+  .stage { position: relative; display: grid; place-items: center; }
+
   .group {
     display: grid;
     grid-template-columns: repeat(8, var(--cell));
@@ -134,16 +137,108 @@
   .clock.no-anim .pivot,
   .clock.quiet .pivot { transition: none !important; }
 
+  /* 设置面板：平时不占视线，鼠标一动浮出来，停手就收 */
+  .dock {
+    position: absolute;
+    left: 50%;
+    top: calc(100% + 18px);
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 5px 6px;
+    border-radius: 999px;
+    background: var(--board);
+    background: color-mix(in srgb, var(--board) 86%, transparent);
+    -webkit-backdrop-filter: blur(14px);
+    backdrop-filter: blur(14px);
+    box-shadow: 0 12px 32px -14px rgba(0, 0, 0, 0.38), 0 0 0 1px var(--rim);
+    color: var(--ink);
+    font: 500 13px/1 system-ui, -apple-system, "PingFang SC", sans-serif;
+    opacity: 0;
+    pointer-events: none;
+    transform: translate(-50%, 6px);
+    transition: opacity 0.28s ease, transform 0.28s ease;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  .dock.show {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translate(-50%, 0);
+  }
+
+  .dock .seg { display: flex; align-items: center; gap: 2px; }
+
+  .dock .rule {
+    width: 1px;
+    height: 14px;
+    margin: 0 5px;
+    background: var(--rim);
+  }
+
+  .dock button {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    padding: 7px 11px;
+    border-radius: 999px;
+    cursor: pointer;
+    opacity: 0.5;
+    transition: opacity 0.18s ease, background-color 0.18s ease, color 0.18s ease;
+  }
+
+  .dock button:hover { opacity: 0.85; }
+
+  .dock button[aria-pressed="true"] {
+    background: var(--ink);
+    color: var(--board);
+    opacity: 1;
+  }
+
+  .dock .sound { padding: 6px 9px; display: grid; place-items: center; }
+  .dock .sound svg { width: 15px; height: 15px; overflow: visible; }
+  .dock .sound .wave { display: none; }
+  .dock .sound .slash { display: inline; }
+  .dock .sound[aria-pressed="true"] .wave { display: inline; }
+  .dock .sound[aria-pressed="true"] .slash { display: none; }
+
   @media (prefers-reduced-motion: reduce) {
     :root { --turn-min: 300ms; --turn-sec: 120ms; }
+    .dock { transition: none; }
   }
 </style>
 </head>
 <body>
-  <main class="clock boot" id="clock" role="img" aria-label="ClockClock">
-    <div class="group" id="hhmm"></div>
-    <div class="group group--sec" id="ss"></div>
-  </main>
+  <div class="stage">
+    <main class="clock boot" id="clock" role="img" aria-label="ClockClock">
+      <div class="group" id="hhmm"></div>
+      <div class="group group--sec" id="ss"></div>
+    </main>
+
+    <nav class="dock" id="dock" aria-label="设置">
+      <div class="seg" role="group" aria-label="运动模式">
+        <button type="button" data-mode="active" aria-pressed="true">活跃</button>
+        <button type="button" data-mode="medium" aria-pressed="false">中等</button>
+        <button type="button" data-mode="quiet" aria-pressed="false">安静</button>
+      </div>
+      <i class="rule" aria-hidden="true"></i>
+      <div class="seg" role="group" aria-label="小时制">
+        <button type="button" data-hours="24" aria-pressed="true">24h</button>
+        <button type="button" data-hours="12" aria-pressed="false">12h</button>
+      </div>
+      <i class="rule" aria-hidden="true"></i>
+      <button type="button" class="sound" data-sound aria-pressed="false" aria-label="电机声">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M4.5 9h3.2l4.8-3.8v13.6L7.7 15H4.5z"/>
+          <path class="wave" d="M16 8.6a5 5 0 0 1 0 6.8M18.8 6a8.6 8.6 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+          <path class="slash" d="M4.5 4.5l15 15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </nav>
+  </div>
 
 <script>
 (() => {
@@ -500,6 +595,7 @@
         removeEventListener('pointerdown', go);
         removeEventListener('keydown', go);
         enable();
+        syncDock();
       };
       addEventListener('pointerdown', go);
       addEventListener('keydown', go);
@@ -533,6 +629,7 @@
     bag = [];
     syncQuietClass();
     snap();
+    syncURL();
   }
 
   function cycleMode() {
@@ -544,20 +641,87 @@
     write('clockclock.hours12', hours12 ? '1' : '0');
     minute = '';
     snap();
+    syncURL();
   }
 
   function setSound(on) {
     write('clockclock.sound', on ? '1' : '0');
     if (on) Sound.enable(); else Sound.disable();
+    syncURL();
+  }
+
+  // 用链接参数打开过的页面，改设置时把参数一起改掉，刷新才不会跳回去；
+  // 从干净地址进来的就只存本机，不往地址栏塞东西。
+  function syncURL() {
+    if (!params.has('mode') && !params.has('h') && !params.has('sound')) return;
+    const url = new URL(location.href);
+    if (url.searchParams.has('mode')) url.searchParams.set('mode', mode);
+    if (url.searchParams.has('h')) url.searchParams.set('h', hours12 ? '12' : '24');
+    if (url.searchParams.has('sound')) url.searchParams.set('sound', Sound.on ? '1' : '0');
+    history.replaceState(null, '', url);
   }
 
   addEventListener('keydown', (e) => {
     if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
     const k = e.key.toLowerCase();
-    if (k === 'm') cycleMode();
-    else if (k === 'h') setHours12(!hours12);
-    else if (k === 's') setSound(!Sound.on);
+    if (k === 'm') { cycleMode(); syncDock(); }
+    else if (k === 'h') { setHours12(!hours12); syncDock(); }
+    else if (k === 's') { setSound(!Sound.on); syncDock(); }
   });
+
+  // ---------------------------------------------------------------- 设置面板
+
+  const dock = document.getElementById('dock');
+  const modeBtns = [...dock.querySelectorAll('[data-mode]')];
+  const hourBtns = [...dock.querySelectorAll('[data-hours]')];
+  const soundBtn = dock.querySelector('[data-sound]');
+
+  function syncDock() {
+    for (const b of modeBtns) b.setAttribute('aria-pressed', String(b.dataset.mode === mode));
+    for (const b of hourBtns) b.setAttribute('aria-pressed', String((b.dataset.hours === '12') === hours12));
+    soundBtn.setAttribute('aria-pressed', String(Sound.on));
+  }
+
+  for (const b of modeBtns) {
+    b.addEventListener('click', () => { setMode(b.dataset.mode); syncDock(); });
+  }
+  for (const b of hourBtns) {
+    b.addEventListener('click', () => { setHours12(b.dataset.hours === '12'); syncDock(); });
+  }
+  soundBtn.addEventListener('click', () => { setSound(!Sound.on); syncDock(); });
+
+  // 鼠标一动就浮出来，停手 2.4 秒收回去；指针停在面板上时不收
+  let dockHideAt = 0;
+
+  function showDock(ms = 2400) {
+    dockHideAt = Math.max(dockHideAt, performance.now() + ms);
+    dock.classList.add('show');
+  }
+
+  function hideDock() {
+    dockHideAt = 0;
+    dock.classList.remove('show');
+  }
+
+  setInterval(() => {
+    if (!dock.classList.contains('show')) return;
+    const now = performance.now();
+    if (dock.matches(':hover')) {
+      dockHideAt = Math.max(dockHideAt, now + 600);
+      return;
+    }
+    if (now > dockHideAt) dock.classList.remove('show');
+  }, 180);
+
+  addEventListener('pointermove', () => showDock(), { passive: true });
+  addEventListener('pointerdown', (e) => { if (!dock.contains(e.target)) showDock(4000); }, { passive: true });
+  addEventListener('keydown', (e) => { if (e.key === 'Tab') showDock(4000); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) hideDock(); });
+  dock.addEventListener('pointerleave', () => showDock(900));
+  dock.addEventListener('focusin', () => showDock(4000));
+  dock.addEventListener('keydown', () => showDock(4000));
+  dock.addEventListener('click', () => showDock(2600));
+  syncDock();
 
   // ---------------------------------------------------------------- 启动
 
