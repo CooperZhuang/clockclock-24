@@ -73,6 +73,84 @@ enum SpinStyle: Int, CaseIterable {
   }
 }
 
+// MARK: - 运动模式与编排
+
+enum MotionMode: Int, CaseIterable {
+  case active = 0, medium, quiet
+
+  var title: String {
+    switch self {
+    case .active: return "活跃"
+    case .medium: return "中等"
+    case .quiet: return "安静"
+    }
+  }
+}
+
+/// 一根针的一次换字：晚多久动、动多久、额外兜几圈
+struct Move {
+  var delay: Double = 0
+  var dur: Double = 0.001
+  var spins: Int = 0
+}
+
+/// 编排：给定这一格在时:分里的位置和一枚随机数，决定这根针怎么动。
+/// 时长按 15 秒基准标定，实际运行时按「换字时长」等比缩放。
+struct Choreo {
+  let name: String
+  let span: Double
+  let build: (_ col: Int, _ row: Int, _ hand: Int, _ rnd: Double) -> Move
+}
+
+let kChoreoBase: Double = 15
+
+let activeChoreos: [Choreo] = [
+  Choreo(name: "齐扫", span: 0) { _, _, _, _ in Move(delay: 0, dur: 14, spins: 1) },
+  Choreo(name: "列波", span: 11) { col, _, _, _ in
+    Move(delay: Double(col) / 7 * 11, dur: 8, spins: 1)
+  },
+  Choreo(name: "回流", span: 11) { col, row, _, _ in
+    Move(delay: Double(7 - col) / 7 * 10 + Double(row) / 2 * 1.2, dur: 9, spins: 1)
+  },
+  Choreo(name: "行波", span: 6) { _, row, _, _ in
+    Move(delay: Double(row) / 2 * 6, dur: 10, spins: 1)
+  },
+  Choreo(name: "斜掠", span: 13) { col, row, _, _ in
+    Move(delay: Double(col + row * 2) / 13 * 13, dur: 7, spins: 1)
+  },
+  Choreo(name: "随机雨", span: 20) { _, _, _, rnd in
+    Move(delay: rnd * 20, dur: 5 + rnd * 4, spins: rnd > 0.55 ? 2 : 1)
+  },
+  Choreo(name: "双速", span: 5) { col, _, _, rnd in
+    col % 2 == 0
+      ? Move(delay: rnd * 3, dur: 3.6, spins: 2)
+      : Move(delay: 2 + rnd * 3, dur: 16, spins: 1)
+  },
+  Choreo(name: "尾潮", span: 18) { _, _, _, rnd in
+    Move(delay: pow(rnd, 3) * 18, dur: 6, spins: 1)
+  },
+  Choreo(name: "先涌后定", span: 7) { _, _, _, rnd in
+    Move(delay: pow(rnd, 0.35) * 7, dur: 5 + rnd * 8, spins: 1)
+  },
+  Choreo(name: "长醒", span: 30) { _, _, _, rnd in
+    Move(delay: rnd * 30, dur: 4.5, spins: 1)
+  }
+]
+
+let mediumChoreos: [Choreo] = [
+  Choreo(name: "慢扫", span: 0) { _, _, _, _ in Move(delay: 0, dur: 20, spins: 1) },
+  Choreo(name: "轻列波", span: 4) { col, _, _, _ in
+    Move(delay: Double(col) / 7 * 4, dur: 12, spins: 1)
+  },
+  Choreo(name: "直落", span: 0) { _, _, _, _ in Move(delay: 0, dur: 18, spins: 0) },
+  Choreo(name: "交错", span: 3.6) { col, _, _, rnd in
+    Move(delay: (col % 2 == 1 ? 3 : 0) + rnd * 0.6, dur: 10, spins: 0)
+  },
+  Choreo(name: "微过冲", span: 2) { _, _, _, rnd in
+    Move(delay: rnd * 2, dur: 10, spins: 0)
+  }
+]
+
 struct Hand {
   var from: Double = 0
   var to: Double = 0
@@ -145,10 +223,14 @@ final class ClockClock {
   var onBattery = false
   var spinStyle: SpinStyle = .mechanical
   var sweepDuration: Double = kDefaultSweep
+  var motionMode: MotionMode = .medium { didSet { choreoBag = [] } }
+  var hours12 = false
 
   private(set) var minute = ""
   private(set) var second = ""
   private(set) var blinkOn = true
+  private(set) var lastChoreo = ""
+  private var choreoBag: [Int] = []
 
   let face: CGFloat
   let pitch: CGFloat
@@ -161,6 +243,11 @@ final class ClockClock {
 
   var secondsSmooth: Bool {
     smooth && smoothSeconds && !(onBattery && batteryThrottle)
+  }
+
+  /// 电池供电时不再跳舞，只留秒位（省电优先）
+  var effectiveMode: MotionMode {
+    (onBattery && batteryThrottle) ? .quiet : motionMode
   }
 
   struct Layout {
@@ -201,7 +288,8 @@ final class ClockClock {
 
   func currentTime() -> String {
     let c = Calendar.current.dateComponents([.hour, .minute, .second], from: Date())
-    return String(format: "%02d%02d%02d", c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
+    return formattedTime(hour: c.hour ?? 0, minute: c.minute ?? 0,
+                         second: c.second ?? 0, hours12: hours12)
   }
 
   func apply(_ time: String, at now: Double) {
@@ -210,7 +298,7 @@ final class ClockClock {
     let hasSeconds = time.count >= 6
     if hhmm != minute {
       minute = hhmm
-      setDigits(time, from: 0, to: 3, dur: smooth ? sweepDuration : 0.001, spin: smooth, now: now)
+      setMinute(time, at: now)
     }
     guard hasSeconds else { return }
     let ss = String(time.suffix(2))
@@ -219,6 +307,75 @@ final class ClockClock {
       setDigits(time, from: 4, to: 5, dur: secondsSmooth ? kTickDuration : 0.001, spin: false, now: now)
     }
     blinkOn = (Int(ss) ?? 0) % 2 == 0
+  }
+
+  /// 切模式 / 切小时制后，让下一枪 apply 把当前数字重新落位一次
+  func resetDigits() {
+    minute = ""
+    second = ""
+  }
+
+  /// 时:分 换字：安静档直接落位，其余按编排给每根针各自的延迟 / 时长 / 圈数
+  private func setMinute(_ time: String, at now: Double) {
+    let chars = Array(time)
+    let instant = !smooth || effectiveMode == .quiet
+    let choreo = instant ? nil : nextChoreo()
+    lastChoreo = instant ? "静止" : (choreo?.name ?? "")
+    let scale = sweepDuration / kChoreoBase
+
+    var plan: [(slot: Int, target: Double, move: Move)] = []
+    plan.reserveCapacity(96)
+    for d in 0...3 {
+      guard let digit = Int(String(chars[d])) else { continue }
+      for k in 0..<6 {
+        let idx = faceIndex(digit: d, clock: k)
+        let col = idx % 8, row = idx / 8
+        for h in 0..<2 {
+          var move = Move(delay: 0, dur: 0.001, spins: 0)
+          if let c = choreo {
+            move = c.build(col, row, h, Double.random(in: 0...1))
+            move.delay *= scale
+            move.dur *= scale
+          }
+          plan.append((idx * 2 + h, Double(glyphs[digit][k][h]), move))
+        }
+      }
+    }
+
+    // 整轮编排要落在 55 秒内，免得下一分钟的换字撞上这一轮还没收尾
+    let end = plan.map { $0.move.delay + $0.move.dur }.max() ?? 0
+    let squeeze = end > 55 ? 55 / end : 1
+    for p in plan {
+      var move = p.move
+      move.delay *= squeeze
+      move.dur *= squeeze
+      setHand(p.slot, target: p.target, move: move, now: now)
+    }
+  }
+
+  private func nextChoreo() -> Choreo? {
+    let list = effectiveMode == .active ? activeChoreos : mediumChoreos
+    guard !list.isEmpty else { return nil }
+    if choreoBag.isEmpty { choreoBag = Array(list.indices).shuffled() }
+    return list[choreoBag.removeLast()]
+  }
+
+  private func setHand(_ slot: Int, target: Double, move: Move, now: Double) {
+    let current = hands[slot].angle(at: now)
+    let base = current.truncatingRemainder(dividingBy: 360)
+    let from360 = base < 0 ? base + 360 : base
+    var delta = target - from360
+    delta = delta.truncatingRemainder(dividingBy: 360)
+    if delta < 0 { delta += 360 }
+    if move.spins > 0 { delta += 360 * Double(move.spins) }
+    if delta <= 0.0005 { return }
+    let curve = spinStyle.curve
+    let over = spinStyle.isBounce ? min(14, delta * 0.05) : 0
+    let tail = spinStyle.isBounce ? min(0.5, max(0.2, move.dur * 0.05)) : 0
+    hands[slot] = Hand(from: current, to: current + delta,
+                       start: now + move.delay, dur: max(move.dur, 0.001),
+                       c1x: curve.0, c1y: curve.1, c2x: curve.2, c2y: curve.3,
+                       bounce: spinStyle.isBounce, over: current + delta + over, tailDur: tail)
   }
 
   func setDigits(_ time: String, from: Int, to: Int, dur: Double, spin: Bool, now: Double) {
@@ -248,18 +405,17 @@ final class ClockClock {
     }
   }
 
-  /// 当前所有指针角度（量化）+ 冒号相位，用于判断这一帧要不要重绘
-  func signature(at now: Double) -> String {
-    var out = ""
-    out.reserveCapacity(hands.count * 4 + 8)
-    for h in hands {
-      out += String(Int((h.angle(at: now) / 1.5).rounded()))
-      out += ","
+  /// 当前所有指针角度（量化）+ 冒号相位，用于判断这一帧要不要重绘。
+  /// 用整数哈希而不是拼字符串：10Hz 下每秒省掉近百次字符串分配。
+  func signature(at now: Double) -> Int {
+    var h = 17
+    for hand in hands {
+      h = h &* 31 &+ Int((hand.angle(at: now) / 1.5).rounded())
     }
-    out += blinkOn ? "1" : "0"
-    out += showColons ? "c" : "-"
-    out += showSeconds ? "s" : "-"
-    return out
+    h = h &* 31 &+ (blinkOn ? 1 : 0)
+    h = h &* 31 &+ (showColons ? 1 : 0)
+    h = h &* 31 &+ (showSeconds ? 1 : 0)
+    return h
   }
 
   func isAnimating(at now: Double) -> Bool {
@@ -312,6 +468,15 @@ final class ClockClock {
 }
 
 // MARK: - 版本
+
+func formattedTime(hour: Int, minute: Int, second: Int, hours12: Bool) -> String {
+  var h = hour
+  if hours12 {
+    h = hour % 12
+    if h == 0 { h = 12 }
+  }
+  return String(format: "%02d%02d%02d", h, minute, second)
+}
 
 func versionParts(_ v: String) -> [Int] {
   v.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
@@ -376,6 +541,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     clock.spinStyle = SpinStyle(rawValue: d.integer(forKey: "spinStyle")) ?? .mechanical
     let sweep = d.integer(forKey: "sweepSeconds")
     clock.sweepDuration = sweep > 0 ? Double(sweep) : kDefaultSweep
+    if let raw = d.object(forKey: "motionMode") as? Int, let mode = MotionMode(rawValue: raw) {
+      clock.motionMode = mode
+    }
+    clock.hours12 = d.object(forKey: "hours12") as? Bool ?? false
+    if let env = ProcessInfo.processInfo.environment["CLOCKCLOCK_MODE"]?.lowercased() {
+      if env == "active" { clock.motionMode = .active }
+      if env == "medium" { clock.motionMode = .medium }
+      if env == "quiet" { clock.motionMode = .quiet }
+    }
+    if ProcessInfo.processInfo.environment["CLOCKCLOCK_H12"] == "1" { clock.hours12 = true }
     clock.onBattery = currentPowerIsBattery()
 
     statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -452,6 +627,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     menu.addItem(item("显示冒号", #selector(toggleColons), nil, state: clock.showColons))
     menu.addItem(item("冒号跳动", #selector(toggleBlink), nil, state: clock.blinkColons))
     menu.addItem(.separator())
+
+    let motion = NSMenuItem(title: "运动模式", action: nil, keyEquivalent: "")
+    let motionMenu = NSMenu()
+    for mode in MotionMode.allCases {
+      let i = NSMenuItem(title: mode.title, action: #selector(pickMotionMode(_:)), keyEquivalent: "")
+      i.target = self
+      i.tag = mode.rawValue
+      i.state = mode == clock.motionMode ? .on : .off
+      motionMenu.addItem(i)
+    }
+    motion.submenu = motionMenu
+    menu.addItem(motion)
+    menu.addItem(item("12 小时制", #selector(toggleHours12), nil, state: clock.hours12))
+
+    menu.addItem(.separator())
     menu.addItem(item("平滑扫动", #selector(toggleSmooth), nil, state: clock.smooth))
     menu.addItem(item("秒位平滑", #selector(toggleSmoothSeconds), nil, state: clock.smoothSeconds))
     menu.addItem(item("电池时秒位直接跳", #selector(toggleBatteryThrottle), nil, state: clock.batteryThrottle))
@@ -524,10 +714,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       case #selector(toggleBatteryThrottle):
         i.state = clock.batteryThrottle ? .on : .off
         i.isEnabled = clock.smoothSeconds
+      case #selector(toggleHours12): i.state = clock.hours12 ? .on : .off
       default: break
       }
     }
     for i in menu.items {
+      if i.title == "运动模式", let sub = i.submenu {
+        for m in sub.items { m.state = m.tag == clock.motionMode.rawValue ? .on : .off }
+      }
       if i.title == "旋转动画", let sub = i.submenu {
         for m in sub.items { m.state = m.tag == clock.spinStyle.rawValue ? .on : .off }
       }
@@ -548,7 +742,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     clock.apply(clock.currentTime(), at: now)
     redraw()
     ensureRendering(at: now)
-    appendLog("painted=\(clock.currentTime()) image=\(clock.imageSize.width)x\(clock.imageSize.height) onBattery=\(clock.onBattery)")
+    appendLog("painted=\(clock.currentTime()) image=\(clock.imageSize.width)x\(clock.imageSize.height) onBattery=\(clock.onBattery) mode=\(clock.effectiveMode.title) choreo=\(clock.lastChoreo)")
   }
 
   private func scheduleTick() {
@@ -571,6 +765,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let busy = clock.smooth && clock.isAnimating(at: now)
     if busy {
       guard renderTimer == nil else { return }
+      lastSignature = .min
       let t = Timer(timeInterval: 1.0 / kFrameRate, repeats: true) { [weak self] _ in
         guard let self else { return }
         let n = CACurrentMediaTime()
@@ -593,7 +788,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     renderTimer = nil
   }
 
-  private var lastSignature = ""
+  private var lastSignature = 0
 
   // MARK: 绘制
 
@@ -647,7 +842,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       .write(to: URL(fileURLWithPath: "/tmp/clockclock-menubar-frame.png"))
     let t = CACurrentMediaTime()
     let probe = (0..<4).map { String(format: "%.2f", clock.hands[$0].angle(at: t)) }.joined(separator: ",")
-    appendLog("dump renders=\(renderCount) sec=\(clock.second) blink=\(clock.blinkOn) probe=\(probe)")
+    appendLog("dump renders=\(renderCount) sec=\(clock.second) blink=\(clock.blinkOn) mode=\(clock.effectiveMode.title) choreo=\(clock.lastChoreo) probe=\(probe)")
   }
 
   private func reportFrame() {
@@ -716,6 +911,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     clock.batteryThrottle.toggle()
     defaults.set(clock.batteryThrottle, forKey: "batteryThrottle")
     applyStateNow()
+  }
+
+  @objc private func pickMotionMode(_ sender: NSMenuItem) {
+    clock.motionMode = MotionMode(rawValue: sender.tag) ?? .medium
+    defaults.set(clock.motionMode.rawValue, forKey: "motionMode")
+    clock.resetDigits()
+    applyStateNow()
+    refreshMenuStates()
+    appendLog("motionMode=\(clock.motionMode.title) effective=\(clock.effectiveMode.title)")
+  }
+
+  @objc private func toggleHours12() {
+    clock.hours12.toggle()
+    defaults.set(clock.hours12, forKey: "hours12")
+    clock.resetDigits()
+    applyStateNow()
+    appendLog("hours12=\(clock.hours12)")
   }
 
   @objc private func pickSpinStyle(_ sender: NSMenuItem) {
@@ -926,6 +1138,17 @@ func dumpOne(_ out: String, _ time: String, colons: Bool, seconds: Bool) {
   rep.size = size
   try? rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: out))
   print("dumped \(time) colons=\(colons) seconds=\(seconds) -> \(out) (\(size.width)x\(size.height)pt, \(pxW)x\(pxH)px)")
+}
+
+if let i = args.firstIndex(of: "--fmt"), i + 1 < args.count {
+  var hours12 = false
+  for a in args[(i + 1)...] { if a.hasPrefix("--h12=") { hours12 = a.hasSuffix("1") } }
+  let parts = args[i + 1].split(separator: ":").compactMap { Int($0) }
+  let h = parts.count > 0 ? parts[0] : 0
+  let m = parts.count > 1 ? parts[1] : 0
+  let s = parts.count > 2 ? parts[2] : 0
+  print(formattedTime(hour: h, minute: m, second: s, hours12: hours12))
+  exit(0)
 }
 
 if let i = args.firstIndex(of: "--dump"), i + 1 < args.count {

@@ -24,7 +24,7 @@
                     0 0 0 1px rgba(46, 38, 26, 0.05);
     --ease: cubic-bezier(0.62, 0.02, 0.28, 1);
 
-    /* 时:分 换字用 15s 慢慢转；秒位每 1s 转 0.8s、停 0.2s */
+    /* 时:分 换字基准时长；秒位每 1s 转 0.8s、停 0.2s */
     --turn-min: 15s;
     --turn-sec: 0.8s;
 
@@ -107,9 +107,6 @@
     will-change: transform;
   }
 
-  /* 秒位：每格只给 0.8s，转完停一下等下秒 */
-  .face.fast .pivot { transition-duration: var(--turn-sec); }
-
   .hand {
     position: absolute;
     left: 50%;
@@ -132,9 +129,10 @@
     background: var(--pin);
   }
 
-  /* 首帧和从前台切回来时：不要过渡，直接落位（放在 .fast 规则之后才压得住它） */
+  /* 首帧和从前台切回来时：不要过渡，直接落位 */
   .clock.boot .pivot,
-  .clock.no-anim .pivot { transition: none; }
+  .clock.no-anim .pivot,
+  .clock.quiet .pivot { transition: none !important; }
 
   @media (prefers-reduced-motion: reduce) {
     :root { --turn-min: 300ms; --turn-sec: 120ms; }
@@ -170,13 +168,17 @@
   ];
 
   const ROWS = 3, COLS_MAIN = 8, COLS_SEC = 4;
-  const FACES = COLS_MAIN * ROWS + COLS_SEC * ROWS;   // 24 + 12
-  const clock = document.getElementById('clock');
-  const pivots = [];
+  const MAIN_FACES = COLS_MAIN * ROWS;                  // 24
+  const SEC_FACES = COLS_SEC * ROWS;                    // 12
+  const FACES = MAIN_FACES + SEC_FACES;                 // 36
+  const HANDS = FACES * 2;                              // 72
 
-  function buildFace(host, fast) {
+  const clock = document.getElementById('clock');
+  const handEls = new Array(HANDS);
+
+  function buildFace(host) {
     const face = document.createElement('div');
-    face.className = fast ? 'face fast' : 'face';
+    face.className = 'face';
     const pair = [0, 1].map(() => {
       const pivot = document.createElement('div');
       pivot.className = 'pivot';
@@ -186,13 +188,22 @@
     });
     face.appendChild(Object.assign(document.createElement('b'), { className: 'pin' }));
     host.appendChild(face);
-    pivots.push(pair);
+    return pair;
   }
 
   const hhmm = document.getElementById('hhmm');
   const ss = document.getElementById('ss');
-  for (let i = 0; i < COLS_MAIN * ROWS; i++) buildFace(hhmm, false);
-  for (let i = 0; i < COLS_SEC * ROWS; i++) buildFace(ss, true);
+  for (let i = 0; i < MAIN_FACES; i++) {
+    const pair = buildFace(hhmm);
+    handEls[i * 2] = pair[0];
+    handEls[i * 2 + 1] = pair[1];
+  }
+  for (let i = 0; i < SEC_FACES; i++) {
+    const pair = buildFace(ss);
+    const face = MAIN_FACES + i;
+    handEls[face * 2] = pair[0];
+    handEls[face * 2 + 1] = pair[1];
+  }
 
   // clock index for every digit/clock slot, per group: row-major, 2 columns per digit
   const faceMap = [];
@@ -203,86 +214,394 @@
   }
   for (let d = 4; d < 6; d++) {
     const slots = [];
-    for (let k = 0; k < 6; k++) slots.push(COLS_MAIN * ROWS + ((k / 2) | 0) * COLS_SEC + (d - 4) * 2 + (k % 2));
+    for (let k = 0; k < 6; k++) slots.push(MAIN_FACES + ((k / 2) | 0) * COLS_SEC + (d - 4) * 2 + (k % 2));
     faceMap.push(slots);
   }
 
-  const angle = new Float64Array(FACES * 2);
+  // ---------------------------------------------------------------- 编排
 
-  function setDigits(hhmmss, from, to, spin) {
-    for (let d = from; d <= to; d++) {
-      const glyph = GLYPHS[Number(hhmmss[d])];
+  // 原作在每两次报时之间有 59 秒的「舞蹈」：48 根针按不同次序离位、兜圈、
+  // 落回新的时间。这里把它拆成「编排」= 每根针的延迟 / 时长 / 额外圈数 /
+  // 缓动曲线。Active 10 套、Medium 5 套、Quiet 不动。
+  const MECH = 'cubic-bezier(0.62, 0.02, 0.28, 1)';   // 机械：慢起、快走、缓收
+  const INERTIA = 'cubic-bezier(0.16, 1, 0.3, 1)';    // 惯性：一下就冲出去
+  const SOFT = 'cubic-bezier(0.33, 0.02, 0.2, 1)';    // 柔：几乎没有起手停顿
+  const TIDY = 'cubic-bezier(0.34, 1.18, 0.64, 1)';   // 轻微过冲再收回
+  const LINEAR = 'linear';
+
+  // c = { col: 0..7, row: 0..2, hand: 0|1, rand: 0..1 }
+  // 时长与延迟都以 15 秒为基准，?turn= 会整体缩放。
+  const ACTIVE = [
+    { name: '齐扫',   build: () => ({ delay: 0, dur: 14, spins: 1, ease: MECH }) },
+    { name: '列波',   build: (c) => ({ delay: (c.col / 7) * 11, dur: 8, spins: 1, ease: MECH }) },
+    { name: '回流',   build: (c) => ({ delay: ((7 - c.col) / 7) * 10 + (c.row / 2) * 1.2, dur: 9, spins: 1, ease: INERTIA }) },
+    { name: '行波',   build: (c) => ({ delay: (c.row / 2) * 6, dur: 10, spins: 1, ease: MECH }) },
+    { name: '斜掠',   build: (c) => ({ delay: ((c.col + c.row * 2) / 13) * 13, dur: 7, spins: 1, ease: INERTIA }) },
+    { name: '随机雨', build: (c) => ({ delay: c.rand * 20, dur: 5 + c.rand * 4, spins: c.rand > 0.55 ? 2 : 1, ease: MECH }) },
+    { name: '双速',   build: (c) => (c.col % 2 === 0
+        ? { delay: c.rand * 3, dur: 3.6, spins: 2, ease: LINEAR }
+        : { delay: 2 + c.rand * 3, dur: 16, spins: 1, ease: MECH }) },
+    { name: '尾潮',   build: (c) => ({ delay: Math.pow(c.rand, 3) * 18, dur: 6, spins: 1, ease: INERTIA }) },
+    { name: '先涌后定', build: (c) => ({ delay: Math.pow(c.rand, 0.35) * 7, dur: 5 + c.rand * 8, spins: 1, ease: MECH }) },
+    { name: '长醒',   build: (c) => ({ delay: c.rand * 30, dur: 4.5, spins: 1, ease: LINEAR }) }
+  ];
+
+  const MEDIUM = [
+    { name: '慢扫',   build: () => ({ delay: 0, dur: 20, spins: 1, ease: SOFT }) },
+    { name: '轻列波', build: (c) => ({ delay: (c.col / 7) * 4, dur: 12, spins: 1, ease: MECH }) },
+    { name: '直落',   build: () => ({ delay: 0, dur: 18, spins: 0, ease: SOFT }) },
+    { name: '交错',   build: (c) => ({ delay: (c.col % 2 ? 3 : 0) + c.rand * 0.6, dur: 10, spins: 0, ease: INERTIA }) },
+    { name: '微过冲', build: (c) => ({ delay: c.rand * 2, dur: 10, spins: 0, ease: TIDY }) }
+  ];
+
+  const MODES = { active: ACTIVE, medium: MEDIUM, quiet: [] };
+  const MODE_KEYS = ['active', 'medium', 'quiet'];
+
+  // ---------------------------------------------------------------- 状态
+
+  const params = new URLSearchParams(location.search);
+  const still = matchMedia('(prefers-reduced-motion: reduce)');
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  const read = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+  const write = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+
+  const turn = Number(params.get('turn'));
+  const tick = Number(params.get('tick'));
+  let turnSec = turn > 0 ? clamp(turn, 0.3, 60) : 15;
+  let tickSec = tick > 0 ? clamp(tick, 0.05, 5) : 0.8;
+
+  const wanted = (params.get('mode') || '').toLowerCase();
+  let mode = MODE_KEYS.includes(wanted) ? wanted
+    : MODE_KEYS.includes(read('clockclock.mode')) ? read('clockclock.mode')
+    : 'active';
+  let hours12 = params.has('h') ? params.get('h') === '12' : read('clockclock.hours12') === '1';
+
+  const angle = new Float64Array(HANDS);
+  let minute = '', second = '';
+  let forceInstant = false;
+  let lastPattern = '';
+  let t0 = 0;                  // 本轮换字开始的 performance 秒，供白噪音算活跃度
+  const moves = [];            // [起点, 终点] 秒，相对 t0
+
+  const pad2 = (n) => String(n).padStart(2, '0');
+
+  function stamp(date) {
+    let h = date.getHours();
+    if (hours12) { h = h % 12; if (h === 0) h = 12; }
+    return pad2(h) + pad2(date.getMinutes()) + pad2(date.getSeconds());
+  }
+
+  const meridian = (date) => (hours12 ? (date.getHours() < 12 ? ' AM' : ' PM') : '');
+  const readable = (t, date) =>
+    `${t.slice(0, 2)}:${t.slice(2, 4)}:${t.slice(4, 6)}${date ? meridian(date) : ''}`;
+
+  // ---------------------------------------------------------------- 落位
+
+  function commit(slot, delta, step) {
+    angle[slot] += delta;
+    const el = handEls[slot];
+    const dur = forceInstant ? 0 : step.dur;
+    if (dur > 0) {
+      el.style.transitionProperty = 'transform';
+      el.style.transitionDuration = dur + 's';
+      el.style.transitionDelay = step.delay + 's';
+      el.style.transitionTimingFunction = step.ease || MECH;
+      moves.push([step.delay, step.delay + dur]);
+    } else {
+      el.style.transition = 'none';
+    }
+    el.style.transform = `rotate(${angle[slot]}deg)`;
+  }
+
+  let bag = [];
+
+  function pickPattern() {
+    const list = MODES[mode] || [];
+    if (!list.length || still.matches) return null;
+    if (!bag.length) {
+      bag = list.slice();
+      for (let i = bag.length - 1; i > 0; i--) {
+        const j = (Math.random() * (i + 1)) | 0;
+        const tmp = bag[i]; bag[i] = bag[j]; bag[j] = tmp;
+      }
+    }
+    return bag.pop();
+  }
+
+  // 时:分 换字：先给每根针算出「延迟 / 时长 / 圈数」，再统一缩放落到 55 秒内
+  function applyMinute(time) {
+    const pattern = pickPattern();
+    lastPattern = pattern ? pattern.name : '静止';
+    const scale = turnSec / 15;
+    const plan = [];
+    let end = 0;
+
+    for (let d = 0; d < 4; d++) {
+      const glyph = GLYPHS[Number(time[d])];
+      const slots = faceMap[d];
+      for (let k = 0; k < 6; k++) {
+        const index = slots[k];
+        const col = index % COLS_MAIN;
+        const row = (index / COLS_MAIN) | 0;
+        for (let h = 0; h < 2; h++) {
+          const slot = index * 2 + h;
+          const current = ((angle[slot] % 360) + 360) % 360;
+          let delta = ((glyph[k][h] - current) % 360 + 360) % 360;
+          let step;
+          if (pattern) {
+            const p = pattern.build({ col, row, hand: h, rand: Math.random() });
+            step = { dur: p.dur * scale, delay: p.delay * scale, ease: p.ease };
+            delta += 360 * (p.spins || 0);
+          } else {
+            step = { dur: 0, delay: 0, ease: MECH };
+          }
+          if (delta < 0.01) continue;
+          end = Math.max(end, step.delay + step.dur);
+          plan.push({ slot, delta, step, spinsUp: 0 });
+        }
+      }
+    }
+
+    const cap = 55;
+    const squeeze = end > cap ? cap / end : 1;
+    t0 = performance.now() / 1000;
+    moves.length = 0;
+    for (const p of plan) {
+      p.step.dur *= squeeze;
+      p.step.delay *= squeeze;
+      commit(p.slot, p.delta, p.step);
+    }
+  }
+
+  // 秒位：整秒一枪，转 tickSec 停剩下
+  function applySeconds(time) {
+    const quick = mode === 'quiet' || still.matches;
+    for (let d = 4; d < 6; d++) {
+      const glyph = GLYPHS[Number(time[d])];
       const slots = faceMap[d];
       for (let k = 0; k < 6; k++) {
         const index = slots[k];
         for (let h = 0; h < 2; h++) {
           const slot = index * 2 + h;
           const current = ((angle[slot] % 360) + 360) % 360;
-          let delta = ((glyph[k][h] - current) % 360 + 360) % 360;
-          if (spin) delta += 360;      // 时分位每次换字都顺时针兜一整圈
-          angle[slot] += delta;
-          pivots[index][h].style.transform = `rotate(${angle[slot]}deg)`;
+          const delta = ((glyph[k][h] - current) % 360 + 360) % 360;
+          if (delta < 0.01) continue;
+          commit(slot, delta, { dur: quick ? 0 : tickSec, delay: 0, ease: MECH });
         }
       }
     }
   }
 
-  const pad2 = (n) => String(n).padStart(2, '0');
-  const stamp = (date) => pad2(date.getHours()) + pad2(date.getMinutes()) + pad2(date.getSeconds());
-  const readable = (t) => `${t.slice(0, 2)}:${t.slice(2, 4)}:${t.slice(4, 6)}`;
-
-  let minute = '';
-
-  function paint(date, spin) {
+  function paint(date) {
     const time = stamp(date);
-    if (time.slice(0, 4) !== minute) {
-      minute = time.slice(0, 4);
-      setDigits(time, 0, 3, spin);
-      document.title = `${time.slice(0, 2)}:${time.slice(2, 4)}`;
+    const hhmmStr = time.slice(0, 4);
+    if (hhmmStr !== minute) {
+      minute = hhmmStr;
+      applyMinute(time);
+      document.title = `${time.slice(0, 2)}:${time.slice(2, 4)}${meridian(date)}`;
     }
-    setDigits(time, 4, 5, false);
-    clock.setAttribute('aria-label', 'ClockClock ' + readable(time));
+    if (time.slice(4, 6) !== second) {
+      second = time.slice(4, 6);
+      applySeconds(time);
+    }
+    clock.setAttribute('aria-label', 'ClockClock ' + readable(time, date));
   }
 
-  const params = new URLSearchParams(location.search);
+  // ---------------------------------------------------------------- 白噪音
+
+  // 电机声：低频 body + 高频沙沙，音量跟着「正在动的针数」走，
+  // 所以只有指针真的在转的时候才响，落定后回到接近静音。
+  const Sound = (() => {
+    let ctx = null, master = null, bodyGain = null, airGain = null;
+    let timer = 0, on = false, started = false;
+
+    function build() {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return false;
+      ctx = new AC();
+
+      master = ctx.createGain();
+      master.gain.value = 0;
+      master.connect(ctx.destination);
+
+      const len = Math.floor(ctx.sampleRate * 4);
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+
+      const body = ctx.createBufferSource();
+      body.buffer = buf; body.loop = true;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass'; bp.frequency.value = 190; bp.Q.value = 0.7;
+      bodyGain = ctx.createGain(); bodyGain.gain.value = 0.9;
+      body.connect(bp); bp.connect(bodyGain); bodyGain.connect(master);
+
+      const air = ctx.createBufferSource();
+      air.buffer = buf; air.loop = true;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass'; lp.frequency.value = 1500; lp.Q.value = 0.4;
+      airGain = ctx.createGain(); airGain.gain.value = 0.34;
+      air.connect(lp); lp.connect(airGain); airGain.connect(master);
+
+      const lfo = ctx.createOscillator();
+      lfo.frequency.value = 0.13;
+      const lfoGain = ctx.createGain();
+      lfoGain.gain.value = 0.2;
+      lfo.connect(lfoGain); lfoGain.connect(airGain.gain);
+      lfo.start();
+
+      body.start(); air.start();
+      return true;
+    }
+
+    function activity() {
+      const now = performance.now() / 1000;
+      let n = 0;
+      for (let i = 0; i < moves.length; i++) {
+        const m = moves[i];
+        if (now >= t0 + m[0] && now < t0 + m[1]) n++;
+      }
+      if (mode !== 'quiet' && !still.matches && now % 1 < tickSec) n += SEC_FACES * 2;
+      return Math.min(1, n / HANDS);
+    }
+
+    function tickGain() {
+      if (!ctx || !on) return;
+      const level = Math.min(0.11, 0.012 + 0.5 * Math.pow(activity(), 0.8));
+      master.gain.setTargetAtTime(level, ctx.currentTime, 0.25);
+    }
+
+    function start() {
+      if (started) return true;
+      if (!build()) return false;
+      started = true;
+      return true;
+    }
+
+    function enable() {
+      if (!start()) return;
+      if (ctx.state === 'suspended') ctx.resume();
+      on = true;
+      clearInterval(timer);
+      timer = setInterval(tickGain, 100);
+      tickGain();
+    }
+
+    function disable() {
+      on = false;
+      clearInterval(timer);
+      timer = 0;
+      if (ctx) master.gain.setTargetAtTime(0, ctx.currentTime, 0.2);
+    }
+
+    // 浏览器要求先有用户手势才能出声：先把监听挂上，任一次点击 / 按键再起
+    function arm() {
+      const go = () => {
+        removeEventListener('pointerdown', go);
+        removeEventListener('keydown', go);
+        enable();
+      };
+      addEventListener('pointerdown', go);
+      addEventListener('keydown', go);
+    }
+
+    return {
+      enable, disable, arm,
+      get on() { return on; }
+    };
+  })();
+
+  // ---------------------------------------------------------------- 开关
+
+  function syncQuietClass() {
+    clock.classList.toggle('quiet', mode === 'quiet' || still.matches);
+    document.documentElement.dataset.mode = mode;
+  }
+
+  function snap() {
+    minute = '';
+    second = '';
+    forceInstant = true;
+    paint(new Date());
+    forceInstant = false;
+  }
+
+  function setMode(next) {
+    if (!MODE_KEYS.includes(next) || next === mode) return;
+    mode = next;
+    write('clockclock.mode', mode);
+    bag = [];
+    syncQuietClass();
+    snap();
+  }
+
+  function cycleMode() {
+    setMode(MODE_KEYS[(MODE_KEYS.indexOf(mode) + 1) % MODE_KEYS.length]);
+  }
+
+  function setHours12(on) {
+    hours12 = !!on;
+    write('clockclock.hours12', hours12 ? '1' : '0');
+    minute = '';
+    snap();
+  }
+
+  function setSound(on) {
+    write('clockclock.sound', on ? '1' : '0');
+    if (on) Sound.enable(); else Sound.disable();
+  }
+
+  addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
+    const k = e.key.toLowerCase();
+    if (k === 'm') cycleMode();
+    else if (k === 'h') setHours12(!hours12);
+    else if (k === 's') setSound(!Sound.on);
+  });
+
+  // ---------------------------------------------------------------- 启动
+
   const frozen = params.get('at');
-  const still = matchMedia('(prefers-reduced-motion: reduce)');
   const paused = frozen && /^\d{4}(\d{2})?$/.test(frozen);
 
-  // ?turn=<秒> 时分位换字时长，?tick=<秒> 秒位每格时长
-  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-  const turn = Number(params.get('turn'));
-  const tick = Number(params.get('tick'));
-  const root = document.documentElement.style;
-  if (turn > 0) root.setProperty('--turn-min', clamp(turn, 0.3, 60) + 's');
-  if (tick > 0) root.setProperty('--turn-sec', clamp(tick, 0.05, 5) + 's');
-
   let timer = 0;
+  let held = false;            // 自动化截图时暂停走时，force() 才不会被下一秒顶掉
 
   function schedule() {
     clearTimeout(timer);
     const wait = 1000 - new Date().getMilliseconds() + 6;
     timer = setTimeout(() => {
-      paint(new Date(), !still.matches);
+      if (held) return;
+      paint(new Date());
       schedule();
     }, wait);
   }
+
+  syncQuietClass();
 
   if (paused) {
     // static frame for screenshots: no transition at all
     const t = frozen.length === 4 ? frozen + '00' : frozen;
     minute = t.slice(0, 4);
-    setDigits(t, 0, 5, false);
+    second = t.slice(4, 6);
+    forceInstant = true;
+    applyMinute(t);
+    applySeconds(t);
+    forceInstant = false;
     document.title = `${t.slice(0, 2)}:${t.slice(2, 4)}`;
-    clock.setAttribute('aria-label', 'ClockClock ' + readable(t));
+    clock.setAttribute('aria-label', 'ClockClock ' + readable(t, new Date()));
   } else {
-    // boot: 秒位先落位，时分位从 12 点慢慢扫到当前时间
+    // boot: 秒位先落位，时分位从 12 点扫到当前时间
     const now = new Date();
-    setDigits(stamp(now), 4, 5, false);
+    const time = stamp(now);
+    second = time.slice(4, 6);
+    forceInstant = true;
+    applySeconds(time);
+    forceInstant = false;
     requestAnimationFrame(() => {
       clock.classList.remove('boot');
       requestAnimationFrame(() => {
-        paint(new Date(), !still.matches);
+        paint(new Date());
         schedule();
       });
     });
@@ -293,13 +612,40 @@
       } else {
         // 切回前台直接落位，别又转十几秒才读得出时间
         clock.classList.add('no-anim');
-        paint(new Date(), false);
+        snap();
         void clock.offsetWidth;
         requestAnimationFrame(() => clock.classList.remove('no-anim'));
         schedule();
       }
     });
   }
+
+  const soundParam = params.has('sound') ? params.get('sound') === '1' : read('clockclock.sound') === '1';
+  if (soundParam) Sound.arm();
+
+  // 调试 / 自动化钩子
+  window.__clockclock = {
+    get mode() { return mode; },
+    get hours12() { return hours12; },
+    get sound() { return Sound.on; },
+    get lastPattern() { return lastPattern; },
+    setMode, setHours12, setSound, cycleMode,
+    hold(on) {
+      held = !!on;
+      if (held) clearTimeout(timer); else schedule();
+    },
+    // 强制走一次换字（和真到点时同一条路径），供截图与自动化核对用
+    force(text) {
+      const m = /^(\d{2}):?(\d{2})(?::?(\d{2}))?$/.exec(text);
+      if (!m) return false;
+      const d = new Date();
+      d.setHours(Number(m[1]), Number(m[2]), Number(m[3] || 0), 0);
+      minute = '';
+      second = '';
+      paint(d);
+      return true;
+    }
+  };
 })();
 </script>
 </body>
